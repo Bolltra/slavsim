@@ -21,6 +21,9 @@ public sealed class Mx43RegisterStore
     private readonly DetectorState[] _detectors;
     private uint _secondCounter;
     private uint _crc32;
+    private bool _autoCrc;
+
+    private static readonly uint[] Crc32Table = BuildCrc32Table();
 
     public Mx43RegisterStore()
     {
@@ -46,8 +49,23 @@ public sealed class Mx43RegisterStore
 
     public uint Crc32
     {
-        get { lock (_lock) return _crc32; }
-        set { lock (_lock) _crc32 = value; }
+        get
+        {
+            lock (_lock)
+            {
+                if (_autoCrc) RefreshCrcLocked();
+                return _crc32;
+            }
+        }
+        set
+        {
+            lock (_lock)
+            {
+                _autoCrc = false;
+                _crc32 = value;
+                Write32Locked(Mx43AddressMap.InfoCrcMsw, _crc32);
+            }
+        }
     }
 
     public uint SecondCounter
@@ -62,7 +80,12 @@ public sealed class Mx43RegisterStore
     public short ReadReg(int address)
     {
         if (address < 1 || address > _regs.Length) return 0;
-        lock (_lock) return _regs[address - 1];
+        lock (_lock)
+        {
+            if (_autoCrc && (address == Mx43AddressMap.InfoCrcMsw || address == Mx43AddressMap.InfoCrcLsw))
+                RefreshCrcLocked();
+            return _regs[address - 1];
+        }
     }
 
     public ushort ReadRegU(int address) => (ushort)ReadReg(address);
@@ -70,7 +93,12 @@ public sealed class Mx43RegisterStore
     public void WriteReg(int address, short value)
     {
         if (address < 1 || address > _regs.Length) return;
-        lock (_lock) _regs[address - 1] = value;
+        lock (_lock)
+        {
+            if (address == Mx43AddressMap.InfoCrcMsw || address == Mx43AddressMap.InfoCrcLsw)
+                _autoCrc = false;
+            _regs[address - 1] = value;
+        }
     }
 
     public void WriteRegU(int address, ushort value) => WriteReg(address, (short)value);
@@ -82,6 +110,10 @@ public sealed class Mx43RegisterStore
         {
             if (TryReadConfigRangeLocked(start, result)) return result;
 
+            int end = start + count - 1;
+            if (_autoCrc && count > 0 && start <= Mx43AddressMap.InfoCrcLsw && end >= Mx43AddressMap.InfoCrcMsw)
+                RefreshCrcLocked();
+
             for (int i = 0; i < count; i++)
             {
                 int addr = start + i;
@@ -91,11 +123,24 @@ public sealed class Mx43RegisterStore
         return result;
     }
 
-    /// <summary>Recompute and write a 32-bit value to two adjacent registers (LSW first). </summary>
+    /// <summary>Write a 32-bit value to two adjacent registers (MSW first).</summary>
     public void Write32(int startReg, uint value)
     {
         WriteRegU(startReg,     (ushort)(value >> 16));   // MSW at first
         WriteRegU(startReg + 1, (ushort)(value & 0xFFFF));
+    }
+
+    /// <summary>
+    /// Recompute the IEEE 802.3 CRC-32 over all configured detector configuration
+    /// blocks and write it into INFO registers 2600..2601 (MSW, LSW).
+    /// </summary>
+    public uint RefreshCrc32()
+    {
+        lock (_lock)
+        {
+            _autoCrc = true;
+            return RefreshCrcLocked();
+        }
     }
 
     /// <summary>Re-pack the entire register space from the in-memory detector state.</summary>
@@ -113,8 +158,9 @@ public sealed class Mx43RegisterStore
             }
 
             // INFO
-            Write32(Mx43AddressMap.InfoCrcMsw, _crc32);
-            Write32(Mx43AddressMap.InfoCounterMsw, _secondCounter);
+            _autoCrc = true;
+            RefreshCrcLocked();
+            Write32Locked(Mx43AddressMap.InfoCounterMsw, _secondCounter);
         }
     }
 
@@ -137,8 +183,45 @@ public sealed class Mx43RegisterStore
             measurementReg = Mx43AddressMap.MeasurementRegFor(d.Line, d.Detector);
             alarmReg       = Mx43AddressMap.AlarmRegFor(d.Line, d.Detector);
         }
-        WriteReg (measurementReg, d.Measurement);
-        WriteRegU(alarmReg,       (ushort)d.ActiveAlarms);
+        WriteRegLocked(measurementReg, d.Measurement);
+        WriteRegLocked(alarmReg,       (short)(ushort)d.ActiveAlarms);
+    }
+
+    private uint RefreshCrcLocked()
+    {
+        _crc32 = ComputeConfigCrc32Locked();
+        Write32Locked(Mx43AddressMap.InfoCrcMsw, _crc32);
+        return _crc32;
+    }
+
+    private uint ComputeConfigCrc32Locked()
+    {
+        uint crc = 0xFFFFFFFFu;
+        var block = new short[Mx43AddressMap.ConfigBlockSize];
+        for (int i = 0; i < _detectors.Length; i++)
+        {
+            var d = _detectors[i];
+            if (d.Config is null) continue;
+
+            // Include slot index so moving a detector between slots changes CRC.
+            crc = Crc32UpdateUInt16(crc, (ushort)i);
+            Array.Clear(block, 0, block.Length);
+            FillConfigBlockLocked(d, block);
+            for (int r = 0; r < block.Length; r++)
+                crc = Crc32UpdateUInt16(crc, (ushort)block[r]);
+        }
+        return ~crc;
+    }
+
+    private void WriteRegLocked(int address, short value)
+    {
+        if (address >= 1 && address <= _regs.Length) _regs[address - 1] = value;
+    }
+
+    private void Write32Locked(int startReg, uint value)
+    {
+        WriteRegLocked(startReg,     (short)(ushort)(value >> 16));
+        WriteRegLocked(startReg + 1, (short)(ushort)(value & 0xFFFF));
     }
 
     private bool TryReadConfigRangeLocked(int start, short[] result)
@@ -159,12 +242,18 @@ public sealed class Mx43RegisterStore
 
         if (detectorIndex < 0 || detectorIndex >= _detectors.Length) return true;
         var d = _detectors[detectorIndex];
-        var c = d.Config;
-        if (c is null) return true;
+        if (d.Config is null) return true;
 
+        FillConfigBlockLocked(d, result);
+        return true;
+    }
+
+    private static void FillConfigBlockLocked(DetectorState d, short[] result)
+    {
+        var c = d.Config!;
         WriteUtf16(result, 0,  c.Label,        16);
         WriteU16  (result, 16, (ushort)(d.Enabled ? 1 : 0));
-        WriteUtf16  (result, 17, string.IsNullOrWhiteSpace(c.FullGasName) ? c.ShortGasName : c.FullGasName, 20);
+        WriteUtf16(result, 17, string.IsNullOrWhiteSpace(c.FullGasName) ? c.ShortGasName : c.FullGasName, 20);
         WriteU16  (result, 37, (ushort)c.Range);
         WriteU16  (result, 38, (ushort)c.DisplayFormat);
         WriteUtf16(result, 39, c.Unit,         5);
@@ -187,7 +276,29 @@ public sealed class Mx43RegisterStore
         WriteU16  (result, 65, (ushort)c.EnableFlags);
         WriteU16  (result, 66, (ushort)c.AckFlags);
         WriteU16  (result, 67, (ushort)c.EdgeFlags);
-        return true;
+    }
+
+    private static uint[] BuildCrc32Table()
+    {
+        var table = new uint[256];
+        for (uint i = 0; i < 256; i++)
+        {
+            uint c = i;
+            for (int bit = 0; bit < 8; bit++)
+                c = (c & 1) != 0 ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+            table[i] = c;
+        }
+        return table;
+    }
+
+    private static uint Crc32UpdateByte(uint crc, byte b)
+        => (crc >> 8) ^ Crc32Table[(crc ^ b) & 0xFF];
+
+    private static uint Crc32UpdateUInt16(uint crc, ushort value)
+    {
+        crc = Crc32UpdateByte(crc, (byte)(value >> 8));
+        crc = Crc32UpdateByte(crc, (byte)(value & 0xFF));
+        return crc;
     }
 
     private static void WriteU16(short[] regs, int offset, ushort value)

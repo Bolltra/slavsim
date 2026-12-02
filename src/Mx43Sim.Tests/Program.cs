@@ -68,6 +68,8 @@ internal static class Program
             TestModbusServer();
             TestSimulator();
             TestAlarmDirections();
+            TestDownwardFaultAlarm();
+            TestConfigCrc32();
             TestWeintekGenerator();
             TestEndToEnd();
             TestLineAssignment();
@@ -337,8 +339,23 @@ internal static class Program
         sim.SetMeasurement(line, det, -5);
         Assert("at -5: underscale at boundary", (ushort)store.ReadRegU(alarmReg), (ushort)0x0008);
 
-        sim.SetMeasurement(line, det, -10);
-        Assert("at -10: underscale only", (ushort)store.ReadRegU(alarmReg), (ushort)0x0008);
+        if (s.Thresholds.Fault != 0)
+        {
+            if (s.Thresholds.Fault < -5)
+            {
+                short aboveFault = (short)(s.Thresholds.Fault + 1);
+                sim.SetMeasurement(line, det, aboveFault);
+                Assert($"at {aboveFault}: underscale only above fault", (ushort)store.ReadRegU(alarmReg), (ushort)AlarmBits.Underscale);
+            }
+            sim.SetMeasurement(line, det, (short)s.Thresholds.Fault);
+            Assert($"at {s.Thresholds.Fault}: underscale + fault at boundary", (ushort)store.ReadRegU(alarmReg),
+                (ushort)(AlarmBits.Underscale | AlarmBits.Fault));
+        }
+        else
+        {
+            sim.SetMeasurement(line, det, -10);
+            Assert("at -10: underscale only", (ushort)store.ReadRegU(alarmReg), (ushort)0x0008);
+        }
 
         sim.SetMeasurement(line, det, 0);
         Assert("back to 0: no alarm", (ushort)store.ReadRegU(alarmReg), (ushort)0);
@@ -390,6 +407,154 @@ internal static class Program
         Assert("falling O2 alarms 1+2 are set", (ushort)sim.GetAlarm(1, 2), (ushort)(AlarmBits.Inst1 | AlarmBits.Inst2));
         sim.SetMeasurement(1, 2, 210);
         Assert("falling O2 alarms clear at normal level", (ushort)sim.GetAlarm(1, 2), (ushort)0);
+        return 0;
+    }
+
+    private static int TestDownwardFaultAlarm()
+    {
+        var cfg = new Mx43Config();
+        cfg.Sensors.Add(new Sensor
+        {
+            Line = 1,
+            Detector = 1,
+            Label = "Pannrum CH4",
+            ShortGasName = "CH4",
+            Range = 100,
+            Thresholds = new AlarmThresholds
+            {
+                Inst1 = 20,
+                Inst2 = 40,
+                Underscale = -5,
+                Overscale = 100,
+                Fault = -15,
+                OutOfRange = 110,
+            },
+            EnableFlags = AlarmEnable.Inst1 | AlarmEnable.Inst2,
+            EdgeFlags = AlarmEdge.Inst1 | AlarmEdge.Inst2,
+        });
+        cfg.Sensors.Add(new Sensor
+        {
+            Line = 1,
+            Detector = 2,
+            Label = "No fault threshold",
+            ShortGasName = "CO",
+            Range = 300,
+            Thresholds = new AlarmThresholds
+            {
+                Inst1 = 30,
+                Underscale = -5,
+                Overscale = 300,
+                Fault = 0,
+                OutOfRange = 330,
+            },
+            EnableFlags = AlarmEnable.Inst1,
+            EdgeFlags = AlarmEdge.Inst1,
+        });
+
+        var store = new Mx43RegisterStore();
+        var sim = new Mx43Simulator(store);
+        sim.Load(cfg);
+
+        int alarmReg1 = Mx43AddressMap.AlarmRegFor(1, 1);
+
+        sim.SetMeasurement(1, 1, -4);
+        Assert("above underscale: no alarm", store.ReadRegU(alarmReg1), (ushort)AlarmBits.None);
+
+        sim.SetMeasurement(1, 1, -5);
+        Assert("at underscale: underscale only", store.ReadRegU(alarmReg1), (ushort)AlarmBits.Underscale);
+
+        sim.SetMeasurement(1, 1, -14);
+        Assert("between underscale and fault: underscale only", store.ReadRegU(alarmReg1), (ushort)AlarmBits.Underscale);
+
+        sim.SetMeasurement(1, 1, -15);
+        Assert("at downward fault boundary: underscale + fault", store.ReadRegU(alarmReg1),
+            (ushort)(AlarmBits.Underscale | AlarmBits.Fault));
+
+        sim.SetMeasurement(1, 1, -120);
+        Assert("far below fault does not set upward OutOfRange", store.ReadRegU(alarmReg1),
+            (ushort)(AlarmBits.Underscale | AlarmBits.Fault));
+
+        sim.SetMeasurement(1, 1, 100);
+        Assert("at overscale: alarms + overscale", store.ReadRegU(alarmReg1),
+            (ushort)(AlarmBits.Inst1 | AlarmBits.Inst2 | AlarmBits.Overscale));
+
+        sim.SetMeasurement(1, 1, 110);
+        Assert("at upward OutOfRange: alarms + overscale + fault + OOR", store.ReadRegU(alarmReg1),
+            (ushort)(AlarmBits.Inst1 | AlarmBits.Inst2 | AlarmBits.Overscale | AlarmBits.Fault | AlarmBits.OutOfRange));
+
+        sim.SetMeasurement(1, 2, 0);
+        Assert("zero fault threshold does not trigger at 0", (ushort)sim.GetAlarm(1, 2), (ushort)AlarmBits.None);
+        sim.SetMeasurement(1, 2, -20);
+        Assert("zero fault threshold triggers underscale only", (ushort)sim.GetAlarm(1, 2), (ushort)AlarmBits.Underscale);
+        return 0;
+    }
+
+    private static int TestConfigCrc32()
+    {
+        var cfg = new Mx43Config();
+        var sensor = new Sensor
+        {
+            Line = 1,
+            Detector = 1,
+            Label = "Pannrum CH4",
+            FullGasName = "Metan",
+            Unit = "%LEL",
+            ShortGasName = "CH4",
+            Range = 100,
+            Thresholds = new AlarmThresholds
+            {
+                Inst1 = 20,
+                Inst2 = 40,
+                Underscale = -5,
+                Overscale = 100,
+                Fault = -15,
+                OutOfRange = 110,
+            },
+            EnableFlags = AlarmEnable.Inst1 | AlarmEnable.Inst2,
+            EdgeFlags = AlarmEdge.Inst1 | AlarmEdge.Inst2,
+        };
+        cfg.Sensors.Add(sensor);
+
+        var store = new Mx43RegisterStore();
+        var sim = new Mx43Simulator(store);
+        sim.Load(cfg);
+
+        uint initialCrc = store.Crc32;
+        Assert("initial config CRC32 is non-zero", initialCrc != 0, true);
+        Assert("CRC32 MSW register matches", store.ReadRegU(Mx43AddressMap.InfoCrcMsw), (ushort)(initialCrc >> 16));
+        Assert("CRC32 LSW register matches", store.ReadRegU(Mx43AddressMap.InfoCrcLsw), (ushort)(initialCrc & 0xFFFF));
+
+        // Live measurements and alarms must NOT change the configuration CRC32.
+        sim.SetMeasurement(1, 1, -20);
+        Assert("measurement change keeps CRC32 unchanged", store.Crc32, initialCrc);
+
+        // Changing detector text (Label) MUST change CRC32 and Modbus registers 2600..2601.
+        sensor.Label = "Kylrum CH4";
+        uint renamedCrc = ((uint)store.ReadRegU(Mx43AddressMap.InfoCrcMsw) << 16) |
+                           store.ReadRegU(Mx43AddressMap.InfoCrcLsw);
+        Assert("label edit changes CRC32 registers", renamedCrc != initialCrc, true);
+
+        // Verify Modbus FC3 read of registers 2600..2601 returns the updated CRC32.
+        var server = new Mx43ModbusServer(store, 0);
+        var fc3 = (byte[])server.GetType()
+            .GetMethod("HandleRequest", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
+            .Invoke(server, new object?[] { (byte)1, (byte)3, new byte[] { 3, 0x0A, 0x28, 0x00, 0x02 } })!;
+        uint modbusCrc = ((uint)fc3[2] << 24) | ((uint)fc3[3] << 16) | ((uint)fc3[4] << 8) | fc3[5];
+        Assert("Modbus FC3 2600..2601 matches updated CRC32", modbusCrc, renamedCrc);
+
+        // Reverting the text back restores the exact original CRC32.
+        sensor.Label = "Pannrum CH4";
+        Assert("reverting label restores original CRC32", store.Crc32, initialCrc);
+
+        // Changing detector ON/OFF status or Fault threshold also changes CRC32.
+        sim.SetEnabled(1, 1, false);
+        uint disabledCrc = store.Crc32;
+        Assert("status OFF changes CRC32", disabledCrc != initialCrc, true);
+        sim.SetEnabled(1, 1, true);
+        Assert("status ON restores CRC32", store.Crc32, initialCrc);
+
+        sensor.Thresholds.Fault = -20;
+        Assert("fault threshold edit changes CRC32", store.Crc32 != initialCrc, true);
         return 0;
     }
 

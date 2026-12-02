@@ -65,6 +65,9 @@ public sealed class Mx43Simulator
         _store.Pack(_config);
     }
 
+    /// <summary>Recompute and publish the configuration CRC32 into registers 2600..2601.</summary>
+    public uint RefreshCrc32() => _store.RefreshCrc32();
+
     /// <summary>
     /// Set the live measurement for one detector. Recomputes the
     /// active-alarm bits from the configured thresholds and writes both
@@ -120,12 +123,14 @@ public sealed class Mx43Simulator
         int idx = StateIndexFor(line, det);
         if (idx < 0 || idx >= _store.Detectors.Length) return;
         _store.Detectors[idx].Enabled = enabled;
+        _store.RefreshCrc32();
     }
 
     public void SetEnabled(Sensor sensor, bool enabled)
     {
         if (sensor.Index < 0 || sensor.Index >= _store.Detectors.Length) return;
         _store.Detectors[sensor.Index].Enabled = enabled;
+        _store.RefreshCrc32();
     }
 
     public bool GetEnabled(int line, int det)
@@ -176,8 +181,8 @@ public sealed class Mx43Simulator
     /// MX43 semantics:
     ///   - Alarm 1/2/3 follow each threshold's configured rising/falling direction
     ///   - Underscale / Overscale latch when value reaches or passes the scale threshold
-    ///   - OutOfRange latches when value reaches or exceeds OutOfRange threshold
-    ///   - Fault latches together with OutOfRange
+    ///   - Fault latches when value reaches or drops below the downward Fault threshold
+    ///   - OutOfRange latches when value reaches or exceeds OutOfRange threshold (also sets Fault)
     /// Only the bits whose corresponding Enable bit is set are returned.
     /// </summary>
     public static AlarmBits ComputeAlarms(DetectorState d)
@@ -196,7 +201,8 @@ public sealed class Mx43Simulator
 
         if (c.Thresholds.Underscale != 0 && v <= c.Thresholds.Underscale) b |= AlarmBits.Underscale;
         if (c.Thresholds.Overscale  != 0 && v >= c.Thresholds.Overscale)  b |= AlarmBits.Overscale;
-        if (c.Thresholds.OutOfRange != 0 && System.Math.Abs(v) >= c.Thresholds.OutOfRange)
+        if (c.Thresholds.Fault      != 0 && v <= c.Thresholds.Fault)      b |= AlarmBits.Fault;
+        if (c.Thresholds.OutOfRange != 0 && v >= c.Thresholds.OutOfRange)
         {
             b |= AlarmBits.OutOfRange;
             b |= AlarmBits.Fault;

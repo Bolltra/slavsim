@@ -1,5 +1,6 @@
 using System;
 using System.Drawing;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Net;
@@ -31,6 +32,7 @@ public sealed class MainForm : Form
     private readonly Button _btnStop = new() { Text = "Stoppa server", Enabled = false };
     private readonly NumericUpDown _numPort = new() { Minimum = 1, Maximum = 65535, Value = 502 };
     private readonly Label _lblIp = new() { Text = "IP: 127.0.0.1", AutoSize = true };
+    private readonly Label _lblCrc = new() { Text = "CRC: —", AutoSize = true };
     private readonly Label _lblStatus = new() { Text = "Inget laddat", AutoSize = true };
     private readonly Label _lblPort = new() { Text = "Port:", AutoSize = true };
 
@@ -43,7 +45,6 @@ public sealed class MainForm : Form
     private readonly CheckBox _chkDetectorOn = new() { Text = "ON (STATUS = 1)", AutoSize = true };
     private readonly NumericUpDown _numMeas = new() { Minimum = -32768, Maximum = 32767, Value = 0 };
     private readonly TrackBar _trkMeas = new() { Minimum = -32768, Maximum = 32767, TickFrequency = 1000 };
-    private readonly Button _btnApply = new() { Text = "Sätt värde (larm räknas ut)" };
     private readonly Button _btnClear = new() { Text = "Nollställ" };
     private readonly Label _lblAlarms = new() { Text = "Aktiva larm: —", AutoSize = true };
 
@@ -57,7 +58,7 @@ public sealed class MainForm : Form
         // Top toolbar
         var top = new FlowLayoutPanel { Dock = DockStyle.Top, Height = 50, Padding = new Padding(8) };
         top.Controls.AddRange(new Control[] {
-            _btnLoadCfg, _btnExport, _lblIp, _lblPort, _numPort, _btnStart, _btnStop, _lblStatus
+            _btnLoadCfg, _btnExport, _lblIp, _lblPort, _numPort, _btnStart, _btnStop, _lblCrc, _lblStatus
         });
         Controls.Add(top);
 
@@ -88,6 +89,7 @@ public sealed class MainForm : Form
         _grid.Columns.Add("inst3", "Alarm 3");
         _grid.Columns.Add("under", "Under");
         _grid.Columns.Add("over", "Över");
+        _grid.Columns.Add("fault", "Fault");
         _grid.Columns.Add("oor", "OOR");
         _grid.Columns.Add("meas", "Mätning");
         _grid.Columns.Add("alarms", "Aktiva larm");
@@ -111,10 +113,11 @@ public sealed class MainForm : Form
         _btnExport.Click += (_, _) => ExportExcel();
         _btnStart.Click += async (_, _) => await StartServerAsync();
         _btnStop.Click += async (_, _) => await StopServerAsync();
-        _btnApply.Click += (_, _) => ApplyMeasurement();
         _btnClear.Click += (_, _) => ClearAlarms();
-        _trkMeas.Scroll += (_, _) => SyncMeasurementNumberFromTrackBar();
-        _numMeas.ValueChanged += (_, _) => SyncTrackBarFromMeasurementNumber();
+        _trkMeas.Scroll += (_, _) => OnTrackBarScroll();
+        _numMeas.ValueChanged += (_, _) => OnMeasurementNumberChanged();
+        _numMeas.TextChanged += (_, _) => OnMeasurementTextChanged();
+        _numMeas.KeyDown += OnMeasurementKeyDown;
         _chkDetectorOn.CheckedChanged += (_, _) => ApplyDetectorStatus();
         _grid.SelectionChanged += (_, _) => OnSelectionChanged();
         _grid.CurrentCellDirtyStateChanged += (_, _) =>
@@ -155,9 +158,8 @@ public sealed class MainForm : Form
         layout.Controls.Add(new Label { Text = "Mätvärde:", AutoSize = true }, 0, 5);
         layout.Controls.Add(_numMeas, 1, 5);
         layout.Controls.Add(_trkMeas, 0, 6);       layout.SetColumnSpan(_trkMeas, 2);
-        layout.Controls.Add(_btnApply, 0, 7);
-        layout.Controls.Add(_btnClear, 1, 7);
-        layout.Controls.Add(_lblAlarms, 0, 8);    layout.SetColumnSpan(_lblAlarms, 2);
+        layout.Controls.Add(_btnClear, 0, 7);      layout.SetColumnSpan(_btnClear, 2);
+        layout.Controls.Add(_lblAlarms, 0, 8);     layout.SetColumnSpan(_lblAlarms, 2);
 
         _grpEditor.Controls.Add(layout);
     }
@@ -176,11 +178,12 @@ public sealed class MainForm : Form
         {
             _config = new Mx43CfgParser(ofd.FileName).Parse();
             _sim.Load(_config, AddressList.Default);
+            UpdateCrcDisplay();
             _lblStatus.Text = $"Cfg: {Path.GetFileName(ofd.FileName)} — {_config.Sensors.Count} sensorer, {_config.Zones.Count} zoner, {_config.Modules.Count} moduler";
             _btnStart.Enabled = true;
             _btnExport.Enabled = true;
             PopulateGrid();
-            Log($"Loaded {_config.Sensors.Count} sensors, {_config.OnBoardRelays.Count} on-board relays, {_config.Modules.Count} modules, {_config.Zones.Count} zones");
+            Log($"Loaded {_config.Sensors.Count} sensors, {_config.OnBoardRelays.Count} on-board relays, {_config.Modules.Count} modules, {_config.Zones.Count} zones (CRC32=0x{_store.Crc32:X8})");
             if (_config.Modules.Count > 0)
             {
                 foreach (var m in _config.Modules)
@@ -192,6 +195,13 @@ public sealed class MainForm : Form
         {
             MessageBox.Show(this, "Kunde inte läsa cfg: " + ex.Message, "Fel", MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
+    }
+
+    private uint UpdateCrcDisplay()
+    {
+        uint crc = _sim.RefreshCrc32();
+        _lblCrc.Text = $"CRC: 0x{crc:X8}";
+        return crc;
     }
 
     private void PopulateGrid()
@@ -230,8 +240,8 @@ public sealed class MainForm : Form
         _lblSel.Text = $"Detektor L{s.Line}D{s.Detector} — {s.Label}";
         _lblSelGas.Text = $"Gas: {s.ShortGasName}   Enhet: {s.Unit}";
         _lblSelRange.Text = $"Range: {s.Range}    DisplayFormat: {s.DisplayFormat}";
-        _lblSelThresh.Text = $"Tröskelvärden:  A1={s.Thresholds.Inst1}   A2={s.Thresholds.Inst2}   A3={s.Thresholds.Inst3}   " +
-                             $"Under={s.Thresholds.Underscale}   Över={s.Thresholds.Overscale}   OOR={s.Thresholds.OutOfRange}";
+        _lblSelThresh.Text = $"Tröskelvärden:  A1={s.Thresholds.Inst1}   A2={s.Thresholds.Inst2}   A3={s.Thresholds.Inst3}\n" +
+                             $"Under={s.Thresholds.Underscale}   Över={s.Thresholds.Overscale}   Fault={s.Thresholds.Fault}   OOR={s.Thresholds.OutOfRange}";
         var d = _sim.Store.Detectors[s.Index];
         _syncingDetectorStatus = true;
         try
@@ -248,22 +258,30 @@ public sealed class MainForm : Form
         _lblAlarms.ForeColor = d.ActiveAlarms == AlarmBits.None ? Color.Black : Color.Red;
     }
 
-    private void ApplyMeasurement()
+    private void ApplyMeasurement(short value)
     {
         var row = CurrentGridRow();
         if (row is null || row.Tag is not Sensor s) return;
+        var d = _sim.Store.Detectors[s.Index];
+        if (d.Measurement == value) return;
         int line = s.Line;
         int det = s.Detector;
-        short v = (short)_numMeas.Value;
-        _sim.SetMeasurement(line, det, v);
+        _sim.SetMeasurement(line, det, value);
         // Refresh the grid row + the right-pane summary
-        var d = _sim.Store.Detectors[s.Index];
-        row.Cells["meas"].Value = d.Measurement;
-        row.Cells["alarms"].Value = d.ActiveAlarms.ToString();
-        RefreshGridRowAppearance(row, d);
+        _updatingGrid = true;
+        try
+        {
+            row.Cells["meas"].Value = d.Measurement;
+            row.Cells["alarms"].Value = d.ActiveAlarms.ToString();
+            RefreshGridRowAppearance(row, d);
+        }
+        finally
+        {
+            _updatingGrid = false;
+        }
         _lblAlarms.Text = "Aktiva larm: " + d.ActiveAlarms;
         _lblAlarms.ForeColor = d.ActiveAlarms == AlarmBits.None ? Color.Black : Color.Red;
-        Log($"L{line}D{det} = {v}  alarms=0x{(ushort)d.ActiveAlarms:X4}");
+        Log($"L{line}D{det} = {value}  alarms=0x{(ushort)d.ActiveAlarms:X4}");
     }
 
     private static readonly string[] ExcelHeaders =
@@ -304,10 +322,18 @@ public sealed class MainForm : Form
         int det = s.Detector;
         _sim.ResetDetector(line, det);
         var d = _sim.Store.Detectors[s.Index];
-        row.Cells["meas"].Value = d.Measurement;
-        row.Cells["alarms"].Value = AlarmBits.None.ToString();
+        _updatingGrid = true;
+        try
+        {
+            row.Cells["meas"].Value = d.Measurement;
+            row.Cells["alarms"].Value = AlarmBits.None.ToString();
+            RefreshGridRowAppearance(row, d);
+        }
+        finally
+        {
+            _updatingGrid = false;
+        }
         ConfigureMeasurementEditorRange(s, d.Measurement);
-        RefreshGridRowAppearance(row, d);
         _lblAlarms.Text = "Aktiva larm: None";
         _lblAlarms.ForeColor = Color.Black;
         Log($"L{line}D{det}: reset (value={d.Measurement}, alarms cleared)");
@@ -321,10 +347,19 @@ public sealed class MainForm : Form
 
         bool enabled = _chkDetectorOn.Checked;
         _sim.SetEnabled(s, enabled);
+        uint crc = UpdateCrcDisplay();
         _chkDetectorOn.Text = enabled ? "ON (STATUS = 1)" : "OFF (STATUS = 0)";
-        row.Cells["status"].Value = enabled;
-        RefreshGridRowAppearance(row, _sim.Store.Detectors[s.Index]);
-        Log($"L{s.Line}D{s.Detector}: STATUS = {(enabled ? "ON (1)" : "OFF (0)")}");
+        _updatingGrid = true;
+        try
+        {
+            row.Cells["status"].Value = enabled;
+            RefreshGridRowAppearance(row, _sim.Store.Detectors[s.Index]);
+        }
+        finally
+        {
+            _updatingGrid = false;
+        }
+        Log($"L{s.Line}D{s.Detector}: STATUS = {(enabled ? "ON (1)" : "OFF (0)")} (CRC32=0x{crc:X8})");
     }
 
     private DataGridViewRow? CurrentGridRow()
@@ -354,6 +389,7 @@ public sealed class MainForm : Form
             row.Cells["inst3"].Value = s.Thresholds.Inst3;
             row.Cells["under"].Value = s.Thresholds.Underscale;
             row.Cells["over"].Value = s.Thresholds.Overscale;
+            row.Cells["fault"].Value = s.Thresholds.Fault;
             row.Cells["oor"].Value = s.Thresholds.OutOfRange;
             row.Cells["meas"].Value = d.Measurement;
             row.Cells["alarms"].Value = d.ActiveAlarms.ToString();
@@ -367,8 +403,8 @@ public sealed class MainForm : Form
 
     private void ConfigureMeasurementEditorRange(Sensor s, short value)
     {
-        int min = new[] { -100, value, s.Thresholds.Underscale - 50 }.Min();
-        int max = new[] { 100, value, s.Range, s.Thresholds.Overscale + 50, s.Thresholds.OutOfRange + 50, s.Thresholds.Fault + 50 }.Max();
+        int min = new[] { -100, value, s.Thresholds.Underscale - 50, s.Thresholds.Fault - 50 }.Min();
+        int max = new[] { 100, value, s.Range, s.Thresholds.Overscale + 50, s.Thresholds.OutOfRange + 50 }.Max();
         min = Math.Max(short.MinValue, min);
         max = Math.Min(short.MaxValue, max);
         if (min >= max) { min = short.MinValue; max = short.MaxValue; }
@@ -389,33 +425,82 @@ public sealed class MainForm : Form
         }
     }
 
-    private void SyncMeasurementNumberFromTrackBar()
+    private void OnTrackBarScroll()
     {
         if (_syncingMeasurementEditor) return;
+        short value = (short)Math.Clamp(_trkMeas.Value, short.MinValue, short.MaxValue);
         _syncingMeasurementEditor = true;
         try
         {
-            _numMeas.Value = Math.Clamp(_trkMeas.Value, (int)_numMeas.Minimum, (int)_numMeas.Maximum);
+            _numMeas.Value = value;
         }
         finally
         {
             _syncingMeasurementEditor = false;
         }
+        ApplyMeasurement(value);
     }
 
-    private void SyncTrackBarFromMeasurementNumber()
+    private void OnMeasurementNumberChanged()
     {
         if (_syncingMeasurementEditor) return;
+        short value = (short)_numMeas.Value;
         _syncingMeasurementEditor = true;
         try
         {
-            int value = (int)_numMeas.Value;
-            _trkMeas.Value = Math.Clamp(value, _trkMeas.Minimum, _trkMeas.Maximum);
+            _trkMeas.Value = Math.Clamp((int)value, _trkMeas.Minimum, _trkMeas.Maximum);
         }
         finally
         {
             _syncingMeasurementEditor = false;
         }
+        ApplyMeasurement(value);
+    }
+
+    private void OnMeasurementTextChanged()
+    {
+        if (_syncingMeasurementEditor) return;
+        if (!TryParseMeasurementText(_numMeas.Text, out short value)) return;
+        _syncingMeasurementEditor = true;
+        try
+        {
+            _trkMeas.Value = Math.Clamp((int)value, _trkMeas.Minimum, _trkMeas.Maximum);
+        }
+        finally
+        {
+            _syncingMeasurementEditor = false;
+        }
+        ApplyMeasurement(value);
+    }
+
+    private void OnMeasurementKeyDown(object? sender, KeyEventArgs e)
+    {
+        if (e.KeyCode != Keys.Enter) return;
+        e.SuppressKeyPress = true;
+        if (!TryParseMeasurementText(_numMeas.Text, out short value)) return;
+        _syncingMeasurementEditor = true;
+        try
+        {
+            _numMeas.Value = value;
+            _trkMeas.Value = Math.Clamp((int)value, _trkMeas.Minimum, _trkMeas.Maximum);
+        }
+        finally
+        {
+            _syncingMeasurementEditor = false;
+        }
+        ApplyMeasurement(value);
+    }
+
+    private static bool TryParseMeasurementText(string? text, out short value)
+    {
+        text = text?.Trim();
+        if (string.IsNullOrEmpty(text))
+        {
+            value = 0;
+            return false;
+        }
+        return short.TryParse(text, NumberStyles.Integer, CultureInfo.CurrentCulture, out value) ||
+               short.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out value);
     }
 
     private void OnGridCellValidating(object? sender, DataGridViewCellValidatingEventArgs e)
@@ -462,7 +547,7 @@ public sealed class MainForm : Form
         else if (column == "meas" && (value < short.MinValue || value > short.MaxValue)) RejectGridEdit(e, "Mätvärde måste vara -32768..32767.");
         else if (column == "range" && (value < 0 || value > ushort.MaxValue)) RejectGridEdit(e, "Range måste vara 0..65535.");
         else if (column == "format" && (value < 0 || value > 2)) RejectGridEdit(e, "Format måste vara 0, 1 eller 2.");
-        else if (column is "inst1" or "inst2" or "inst3" or "under" or "over" or "oor")
+        else if (column is "inst1" or "inst2" or "inst3" or "under" or "over" or "fault" or "oor")
         {
             if (value < short.MinValue || value > short.MaxValue) RejectGridEdit(e, "Larmgräns måste vara -32768..32767.");
         }
@@ -519,14 +604,20 @@ public sealed class MainForm : Form
         var row = _grid.Rows[e.RowIndex];
         if (row.Tag is not Sensor s) return;
 
-        _sim.SetEnabled(s, ReadBoolCell(row, "status", _sim.GetEnabled(s)));
+        bool enabled = ReadBoolCell(row, "status", _sim.GetEnabled(s));
+        _sim.SetEnabled(s, enabled);
+        uint crc = UpdateCrcDisplay();
         RefreshGridRowAppearance(row, _sim.Store.Detectors[s.Index]);
         if (ReferenceEquals(row, CurrentGridRow())) RefreshDetectorEditor(row, s);
+        Log($"L{s.Line}D{s.Detector}: STATUS = {(enabled ? "ON (1)" : "OFF (0)")} (CRC32=0x{crc:X8})");
     }
 
     private void ApplyGridEdit(DataGridViewRow row, Sensor s, string column)
     {
         if (column == "addr") return;
+
+        uint previousCrc = _store.Crc32;
+        bool configChanged = true;
 
         switch (column)
         {
@@ -573,16 +664,32 @@ public sealed class MainForm : Form
                 s.Thresholds.Overscale = ReadIntCell(row, "over", s.Thresholds.Overscale);
                 RecomputeCurrentAlarm(s);
                 break;
+            case "fault":
+                s.Thresholds.Fault = ReadIntCell(row, "fault", s.Thresholds.Fault);
+                RecomputeCurrentAlarm(s);
+                break;
             case "oor":
                 s.Thresholds.OutOfRange = ReadIntCell(row, "oor", s.Thresholds.OutOfRange);
                 RecomputeCurrentAlarm(s);
                 break;
             case "meas":
+                configChanged = false;
                 _sim.SetMeasurement(s.Line, s.Detector, (short)ReadIntCell(row, "meas", _sim.GetMeasurement(s.Line, s.Detector)));
                 break;
             case "alarms":
+                configChanged = false;
                 if (TryParseAlarmBits(ReadTextCell(row, "alarms"), out var bits)) _sim.SetAlarm(s.Line, s.Detector, bits);
                 break;
+            default:
+                configChanged = false;
+                break;
+        }
+
+        if (configChanged)
+        {
+            uint crc = UpdateCrcDisplay();
+            if (crc != previousCrc)
+                Log($"L{s.Line}D{s.Detector} {column} ändrad (CRC32=0x{crc:X8})");
         }
     }
 
@@ -637,7 +744,7 @@ public sealed class MainForm : Form
             : detector.ActiveAlarms == AlarmBits.None ? Color.Empty : Color.MistyRose;
 
     private static bool IsIntegerColumn(string column)
-        => column is "line" or "det" or "range" or "format" or "inst1" or "inst2" or "inst3" or "under" or "over" or "oor" or "meas";
+        => column is "line" or "det" or "range" or "format" or "inst1" or "inst2" or "inst3" or "under" or "over" or "fault" or "oor" or "meas";
 
     private static bool TryParseSensorKind(string text, out bool analog)
     {
