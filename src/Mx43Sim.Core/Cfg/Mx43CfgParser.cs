@@ -236,27 +236,33 @@ public sealed class Mx43CfgParser
 
     // -------- Detector list at 0x9A00 --------
     //
-    // The .cfg stores a packed, variable-length list of detector
-    // definitions at 0x9A00. Each entry is:
+    // The .cfg stores a fixed-stride table of up to 32 detector
+    // definitions at 0x9A00..0x9EC0. Each entry is 0x26 = 38 bytes:
     //
-    //   word 0  sensorId   (global 1-based index across all 8 lines,
-    //                       i.e. (line-1)*32 + det)
-    //   word 1  moduleId   (the physical MX43 module the detector is
-    //                       wired to; not the same as the module-id
-    //                       used by relay records)
-    //   word 2  inputIndex (0..7 within the module)
-    //   UTF-16 null-terminated display name (variable length, padded
-    //                       so the next entry starts on an even byte)
+    //   +0x00  u16 sensorId   (5-bit detector address + 3-bit line:
+    //                          top 3 bits = line - 1 (0..7),
+    //                          low 5 bits = detector 1..31, or 0 for detector 32!
+    //                          e.g. L1D1..L1D31 = 0x0001..0x001F, L1D32 = 0x0000,
+    //                               L2D1..L2D31 = 0x0021..0x003F, L2D32 = 0x0020,
+    //                               L8D1..L8D31 = 0x00E1..0x00FF, L8D32 = 0x00E0;
+    //                          0x0100 = direct 4-20 mA analog channel)
+    //   +0x02  u16 moduleId   (0xFFFF for direct digital detectors, or the
+    //                          physical MX43 module the detector is wired to)
+    //   +0x04  u16 inputIndex (0..7 within the module / analog channel index)
+    //   +0x06  16 x UTF-16LE  display name (32 bytes, zero-padded)
     //
     // The list is in the same order as the sensor records at 0xA000,
     // so entry N corresponds to the N-th non-empty 0xA000 record. We
     // use the sensorId to compute Line/Detector for each Sensor,
     // which is how the .cfg encodes the Modbus line assignment.
     //
-    // Verified against the Volvo Skövde MX43-8 export (19 detectors
-    // across 2 lines): sensorIds 1-3 -> line 1 det 1-3 (Kylmaskin),
-    // 33-40 -> line 2 det 1-8 (NH3 analog-input module),
-    // 41-48 -> line 2 det 9-16 (CO/H2).
+    // Verified against Volvo Skövde MX43-8 (1-3 -> L1D1-3, 33-48 -> L2D1-16),
+    // Polypeptide (225-235 -> L8D1-11, 0x0100 -> analog ch 1-7), and
+    // D25.cfg (32 detectors on Line 1: 0x0001..0x001F -> L1D1..31,
+    // 0x0000 -> L1D32).
+
+    private const int DetectorRecordSize = 0x26;
+    private const int DetectorRecordBase = 0x9A00;
 
     private void AssignLinesFromDetectorList(Mx43Config cfg)
     {
@@ -268,27 +274,25 @@ public sealed class Mx43CfgParser
         // file-position-derived Line/Detector.
         //
         // The first word of each 0x9A00 entry is either:
-        //   - a global 1-based sensor index sensorId = (line-1)*32 + det
-        //     (used by COM43 when it has explicitly placed the detector
-        //      on a line, e.g. Volvo, Nynäs, Gotland, ppm1), or
+        //   - 0x0000..0x00FF: digital detector encoded as
+        //     ((line - 1) << 5) | (det & 0x1F), where low 5 bits == 0
+        //     represents detector 32 on that line (so L1D32 = 0x0000,
+        //     L2D32 = 0x0020, ..., L8D32 = 0x00E0), or
         //   - 0x0100 (256) for direct 4-20 mA analog channels. In that
         //     case inputIndex is the 0-based analog channel/line number,
         //     the display position is detector 1 on that line, and the
         //     Modbus registers are the analog ranges 2257..2264 and
-        //     2557..2564 (verified by ppm.cfg and the Nynäs screenshots), or
-        //   - high ids 225..255, which are still regular global ids
-        //     and therefore map to line 8 (225 = L8D1, 226 = L8D2,
-        //     ...). This is visible in exports that also carry L8M...
-        //     module definitions in the 0x8500 table.
+        //     2557..2564 (verified by ppm.cfg and the Nynäs screenshots).
         //
         int n = Math.Min(entries.Count, cfg.Sensors.Count);
         for (int i = 0; i < n; i++)
         {
             int sid = entries[i].SensorId;
-            if (sid >= 1 && sid <= 255)
+            if (sid >= 0 && sid <= 255)
             {
-                cfg.Sensors[i].Line     = (sid - 1) / 32 + 1;
-                cfg.Sensors[i].Detector = (sid - 1) % 32 + 1;
+                cfg.Sensors[i].Line     = (sid >> 5) + 1;
+                int det                 = sid & 0x1F;
+                cfg.Sensors[i].Detector = det == 0 ? 32 : det;
                 cfg.Sensors[i].AnalogChannel = 0;
             }
             else if (sid == 0x0100)
@@ -311,42 +315,26 @@ public sealed class Mx43CfgParser
     private List<DetectorEntry> ParseDetectorList()
     {
         var list = new List<DetectorEntry>();
-        int off = 0x9A00;
         int limit = Math.Min(0xA000, _data.Length);
-        int guard = 0;
-        while (off + 6 <= limit && guard < 64)
+        for (int i = 0; i < 32; i++)
         {
-            int sid = ReadUInt16(off);
-            // Skip padding/alignment bytes until we find a plausible sid.
-            if (sid < 1 || sid > 0x100)
-            {
-                off += 2;
-                continue;
-            }
-            int modId = ReadUInt16(off + 2);
-            int idx   = ReadUInt16(off + 4);
+            int off = DetectorRecordBase + i * DetectorRecordSize;
+            if (off + DetectorRecordSize > limit) break;
 
-            // Read the UTF-16 null-terminated display name and advance
-            // past it. Names are at most ~17 wchar; we cap at 32 to be
-            // safe.
-            var sb = new StringBuilder();
-            int j = 6;
-            while (j < 0x40 && off + j + 1 < limit)
-            {
-                ushort v = (ushort)(_data[off + j] | (_data[off + j + 1] << 8));
-                if (v == 0) { j += 2; break; }
-                sb.Append(char.IsControl((char)v) ? '?' : (char)v);
-                j += 2;
-            }
-            if (j == 6)
-            {
-                // No name: not a real entry, skip.
-                off += 2;
+            int sid     = ReadUInt16(off + 0);
+            int modId   = ReadUInt16(off + 2);
+            int idx     = ReadUInt16(off + 4);
+            string name = ReadUtf16(off + 6, 16).TrimEnd('\0', ' ');
+
+            // Unused slots are all zeroes. Note that sid == 0 is valid for
+            // Line 1 Detector 32, which still has modId/name populated.
+            if (sid == 0 && modId == 0 && idx == 0 && string.IsNullOrWhiteSpace(name))
                 continue;
-            }
-            list.Add(new DetectorEntry(sid, modId, idx, sb.ToString().TrimEnd()));
-            off += j;
-            guard++;
+
+            if (sid > 0x0100)
+                continue;
+
+            list.Add(new DetectorEntry(sid, modId, idx, name));
         }
         return list;
     }

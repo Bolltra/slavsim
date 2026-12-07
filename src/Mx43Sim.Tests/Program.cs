@@ -72,6 +72,7 @@ internal static class Program
             TestConfigCrc32();
             TestWeintekGenerator();
             TestEndToEnd();
+            TestDetector32LineAssignment();
             TestLineAssignment();
             TestLineAssignmentAllFiles();
         }
@@ -1017,6 +1018,101 @@ internal static class Program
         finally
         {
             server.StopAsync().GetAwaiter().GetResult();
+        }
+        return 0;
+    }
+
+    /// <summary>
+    /// Regression test for MX43 detector 32 addressing: COM43 encodes
+    /// detector 32 on each line with low 5 bits == 0 (0x0000 for L1D32,
+    /// 0x0020 for L2D32, ..., 0x00E0 for L8D32) in the fixed-stride 0x26
+    /// table at 0x9A00. Previously sid == 0 was skipped and the UTF-16
+    /// 'L' (0x004C = 76) of "L1M32" was misread as L3D12 with label "32".
+    /// </summary>
+    private static int TestDetector32LineAssignment()
+    {
+        static void WriteU16(byte[] buf, int off, ushort val)
+        {
+            buf[off]     = (byte)(val & 0xFF);
+            buf[off + 1] = (byte)(val >> 8);
+        }
+
+        static void WriteUtf16Fixed(byte[] buf, int off, string text, int maxWchars)
+        {
+            int len = Math.Min(text.Length, maxWchars);
+            for (int i = 0; i < len; i++)
+                WriteU16(buf, off + i * 2, text[i]);
+        }
+
+        static void WriteSensorRecord(byte[] buf, int slot, string gasName, string shortGas, ushort range)
+        {
+            int off = 0xA000 + slot * 0x74;
+            WriteUtf16Fixed(buf, off + 0x00, gasName, 16);
+            WriteU16(buf, off + 0x28, range);
+            WriteUtf16Fixed(buf, off + 0x2C, "%VOL", 5);
+            WriteUtf16Fixed(buf, off + 0x36, shortGas, 4);
+        }
+
+        static void WriteDetectorEntry(byte[] buf, int slot, ushort sid, ushort modId, ushort inputIndex, string displayName)
+        {
+            int off = 0x9A00 + slot * 0x26;
+            WriteU16(buf, off + 0, sid);
+            WriteU16(buf, off + 2, modId);
+            WriteU16(buf, off + 4, inputIndex);
+            WriteUtf16Fixed(buf, off + 6, displayName, 16);
+        }
+
+        // Case 1: Full 32 digital detectors on Line 1 (L1M1..L1M32).
+        var cfgBytes = new byte[0xB000];
+        WriteUtf16Fixed(cfgBytes, 0x8000, "MX43", 16);
+        for (int i = 0; i < 32; i++)
+        {
+            int detNo = i + 1;
+            ushort sid = (ushort)(detNo & 0x1F); // 1..31, then 0 for det 32
+            WriteDetectorEntry(cfgBytes, i, sid, 0xFFFF, 0, $"L1M{detNo}");
+            WriteSensorRecord(cfgBytes, i, "Carbon dioxide", "CO2", 500);
+        }
+
+        var cfg = new Mx43CfgParser(cfgBytes).Parse();
+        Assert("32-det cfg sensor count", cfg.Sensors.Count, 32);
+        for (int i = 0; i < 32; i++)
+        {
+            var s = cfg.Sensors[i];
+            int detNo = i + 1;
+            Assert($"L1D{detNo} line", s.Line, 1);
+            Assert($"L1D{detNo} detector", s.Detector, detNo);
+            Assert($"L1D{detNo} label", s.Label, $"L1M{detNo}");
+            Assert($"L1D{detNo} reg", Mx43AddressMap.MeasurementRegFor(s), 2000 + detNo);
+        }
+
+        // Case 2: Detector 32 on lines 1, 2, 8 + regular L2D1/L8D1 + analog 0x0100 + 16-char label.
+        var mixed = new byte[0xB000];
+        WriteUtf16Fixed(mixed, 0x8000, "MX43", 16);
+        var specs = new (ushort Sid, ushort ModId, ushort Idx, string Name, int ExpLine, int ExpDet, bool ExpAnalog, int ExpReg)[]
+        {
+            (0x0000, 0xFFFF, 0, "ABCDEFGHIJKLMNOP", 1, 32, false, 2032), // full 16-char label, no null
+            (0x0021, 0xFFFF, 0, "L2M1",             2,  1, false, 2033),
+            (0x0020, 0xFFFF, 0, "L2M32",            2, 32, false, 2064),
+            (0x00E1, 0xFFFF, 0, "L8M1",             8,  1, false, 2225),
+            (0x00E0, 0xFFFF, 0, "L8M32",            8, 32, false, 2256),
+            (0x0100, 0x0100, 2, "Analog 3",         3,  1, true,  2259),
+        };
+        for (int i = 0; i < specs.Length; i++)
+        {
+            WriteDetectorEntry(mixed, i, specs[i].Sid, specs[i].ModId, specs[i].Idx, specs[i].Name);
+            WriteSensorRecord(mixed, i, "Methane", "CH4", 100);
+        }
+
+        var mixedCfg = new Mx43CfgParser(mixed).Parse();
+        Assert("mixed det32 sensor count", mixedCfg.Sensors.Count, specs.Length);
+        for (int i = 0; i < specs.Length; i++)
+        {
+            var s = mixedCfg.Sensors[i];
+            Assert($"mixed[{i}] line", s.Line, specs[i].ExpLine);
+            Assert($"mixed[{i}] det", s.Detector, specs[i].ExpDet);
+            Assert($"mixed[{i}] analog", s.IsAnalog, specs[i].ExpAnalog);
+            Assert($"mixed[{i}] label", s.Label, specs[i].Name);
+            Assert($"mixed[{i}] reg", Mx43AddressMap.MeasurementRegFor(s), specs[i].ExpReg);
         }
         return 0;
     }
